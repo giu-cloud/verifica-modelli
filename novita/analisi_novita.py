@@ -27,6 +27,18 @@ LEADS = [(3, 12, "3-12"), (15, 24, "12-24"), (27, 48, "24-48"), (51, 96, "48-96"
 TYPES = {1: "cala", 2: "entra", 3: "rotazione", 4: "forza"}
 RNG = np.random.default_rng(20261205)
 CORSE = [int(x) for x in os.environ.get("CORSE", "0,12").split(",")]
+# ANNI (5/12 notte): solo le corse nuove di quegli anni (metà per imparare 2023,2025; per verificare 2024,2026). I file
+# degli altri mesi possono esserci: servono per la corsa di 12 ore prima e per il vero dopo la fine dell'anno.
+ANNI = {int(x) for x in os.environ.get("ANNI", "").split(",") if x.strip()}
+# SOLO (5/12 notte): i casi solo delle novità di questi modelli (gli altri si caricano lo stesso, per il voto e il consenso).
+# Ogni riga delle tabelle è di un modello, quindi i risultati di più corse con SOLO diversi si mettono insieme così come sono.
+# Serve per la memoria: con tutti i modelli e tutte le aree i casi non stanno in 7 GB.
+SOLO = {x for x in os.environ.get("SOLO", "").split(",") if x.strip()}
+
+
+def year_of(T):
+    # le ore dei file contano dal 1/1/2020 00 UTC (scarica.py)
+    return (dt.datetime(2020, 1, 1) + dt.timedelta(hours=int(T))).year
 
 
 def load(folder, aree_path):
@@ -147,8 +159,12 @@ def run(folder, areas_sel, seal):
     cases = collections.defaultdict(list)
     nco = collections.Counter()
     for m in M:
+        if SOLO and m not in SOLO:
+            continue
         R = M[m]
         for i, T in enumerate(R["runs"]):
+            if ANNI and year_of(T) not in ANNI:
+                continue
             io = R["idx"].get(int(T - 12))
             if io is None:
                 continue
@@ -311,7 +327,7 @@ def main():
     folder = sys.argv[1]; seal = "--sigillo" in sys.argv
     sel = set(sys.argv[sys.argv.index("--aree") + 1].split(",")) if "--aree" in sys.argv else None
     M, cases, asc, boxes, areas_sel = run(folder, sel, seal)
-    print(f"# Novità di uno: {folder}, aree {', '.join(sorted(areas_sel))}\n")
+    print(f"# Novità di uno: {folder}, aree {', '.join(sorted(areas_sel))}{', anni ' + ','.join(map(str, sorted(ANNI))) if ANNI else ''}{', novità di ' + ','.join(sorted(SOLO)) if SOLO else ''}\n")
     print(f"Modelli: {', '.join(f'{m} ({len(M[m][chr(114) + chr(117) + chr(110) + chr(115)])} corse)' for m in M)}. "
           f"Finestre ASCAT con almeno 8 celle nelle aree: {sum(1 for (V, b) in asc if boxes[b][0] in areas_sel)}.\n")
     # conteggi
