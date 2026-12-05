@@ -1,0 +1,101 @@
+name: scarica
+# Archivio della "novità di uno": modelli globali (IFS, AIFS, GFS, GEFS controllo), ERA5 e ASCAT ai 771 punti al largo
+# delle nove aree (novita/aree.json). Solo dati aperti. Parte quando cambia richieste/scarica.txt, o a mano.
+# richieste/scarica.txt: una riga per lavoro, "modelli AAAA-MM", "era5 AAAA-MM" o "ascat AAAA-MM".
+# Ogni lavoro mette i suoi file nella release dati-AAAA-MM (mod_*.npz, era5_*.npz, ascat_*.npz, tempi_*.json).
+on:
+  push:
+    branches: [main]
+    paths: ['richieste/scarica.txt']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: scarica
+  cancel-in-progress: false
+jobs:
+  piano:
+    runs-on: ubuntu-latest
+    outputs:
+      dati: ${{ steps.p.outputs.dati }}
+      sat: ${{ steps.p.outputs.sat }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: p
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          rows = [l.split() for l in open('richieste/scarica.txt') if l.strip() and not l.startswith('#')]
+          dati = [{"cosa": r[0], "mese": r[1]} for r in rows if r[0] in ("modelli", "era5")]
+          sat = [{"cosa": r[0], "mese": r[1]} for r in rows if r[0] == "ascat"]
+          print("dati=" + json.dumps(dati or [{"cosa": "niente", "mese": "-"}]))
+          print("sat=" + json.dumps(sat or [{"cosa": "niente", "mese": "-"}]))
+          PY
+  dati:
+    needs: piano
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 14
+      matrix:
+        include: ${{ fromJSON(needs.piano.outputs.dati) }}
+    steps:
+      - uses: actions/checkout@v4
+        if: matrix.cosa != 'niente'
+      - if: matrix.cosa != 'niente'
+        run: pip install -q numpy eccodes netCDF4 requests
+      - name: lavoro
+        if: matrix.cosa != 'niente'
+        run: |
+          M=${{ matrix.mese }}; D0="$M-01"; D1=$(date -d "$D0 +1 month -1 day" +%F)
+          mkdir -p out && cd out
+          if [ "${{ matrix.cosa }}" = "modelli" ]; then python3 ../novita/scarica.py modelli "$D0" "$D1" --corse 0,6,12,18 2>&1 | tee lavoro.log
+          else python3 ../novita/scarica.py era5 "$D0" "$D1" 2>&1 | tee lavoro.log; fi
+          mv tempi_*.json "tempi_${{ matrix.cosa }}_$M.json" 2>/dev/null || true
+      - name: release
+        if: always() && matrix.cosa != 'niente'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd out 2>/dev/null || exit 0; ls *.npz >/dev/null 2>&1 || exit 0
+          T=dati-${{ matrix.mese }}
+          gh release view "$T" >/dev/null 2>&1 || gh release create "$T" --title "$T" --notes "Novità di uno: dati aperti ai punti al largo (vedi README)" || true
+          for k in 1 2 3; do gh release upload "$T" *.npz tempi_*.json --clobber && break; sleep 10; done
+  sat:
+    needs: piano
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        include: ${{ fromJSON(needs.piano.outputs.sat) }}
+    steps:
+      - uses: actions/checkout@v4
+        if: matrix.cosa != 'niente'
+      - if: matrix.cosa != 'niente'
+        run: pip install -q numpy netCDF4 requests
+      - name: lavoro
+        if: matrix.cosa != 'niente'
+        env:
+          EARTHDATA_USER: ${{ secrets.EARTHDATA_USER }}
+          EARTHDATA_PASS: ${{ secrets.EARTHDATA_PASS }}
+        run: |
+          if [ -n "$EARTHDATA_USER" ] && [ -n "$EARTHDATA_PASS" ]; then
+            printf 'machine urs.earthdata.nasa.gov login %s password %s\n' "$EARTHDATA_USER" "$EARTHDATA_PASS" > ~/.netrc; chmod 600 ~/.netrc
+            echo "ASCAT da PO.DAAC (account Earthdata)"
+          else echo "ASCAT dalla KNMI Data Platform (chiave anonima, lenta)"; fi
+          M=${{ matrix.mese }}; D0="$M-01"; D1=$(date -d "$D0 +1 month -1 day" +%F)
+          mkdir -p out && cd out && python3 ../novita/scarica.py ascat "$D0" "$D1" 2>&1 | tee lavoro.log
+          mv tempi_ascat.json "tempi_ascat_$M.json" 2>/dev/null || true
+      - name: release
+        if: always() && matrix.cosa != 'niente'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          rm -f ~/.netrc
+          cd out 2>/dev/null || exit 0; ls *.npz >/dev/null 2>&1 || exit 0
+          T=dati-${{ matrix.mese }}
+          gh release view "$T" >/dev/null 2>&1 || gh release create "$T" --title "$T" --notes "Novità di uno: dati aperti ai punti al largo (vedi README)" || true
+          for k in 1 2 3; do gh release upload "$T" *.npz tempi_*.json --clobber && break; sleep 10; done
