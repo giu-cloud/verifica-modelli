@@ -289,16 +289,16 @@ def pick(agg, m, cat, leads=None, types=None):
     return rows
 
 
-def boot(rows, rows_ctrl=None, B=2000):
-    """p media sui casi, intervallo a blocchi di settimana; con il controllo, la differenza."""
+def boot(rows, rows_ctrl=None, B=2000, blk=1):
+    """p media sui casi, intervallo a blocchi di settimana (blk settimane per blocco); con il controllo, la differenza."""
     if not rows:
         return None
     wk = collections.defaultdict(list)
     for r in rows:
-        wk[r[0]].append(r)
+        wk[r[0] // blk].append(r)
     wkc = collections.defaultdict(list)
     for r in rows_ctrl or []:
-        wkc[r[0]].append(r)
+        wkc[r[0] // blk].append(r)
     weeks = sorted(set(wk) | set(wkc))
     p = np.mean([r[1] for r in rows]); a = sum(r[2] for r in rows) / max(sum(r[3] for r in rows), 1e-9)
     pc = np.mean([r[1] for r in rows_ctrl]) if rows_ctrl else None
@@ -317,6 +317,23 @@ def boot(rows, rows_ctrl=None, B=2000):
     if rows_ctrl:
         out.update(pc=pc, nc=len(rows_ctrl), d=p - pc, dlo=np.percentile(bd, 2.5) if bd else np.nan, dhi=np.percentile(bd, 97.5) if bd else np.nan)
     return out
+
+
+def boot_pair(ra, rb, B=2000, blk=1):
+    """F3 (6/12): differenza tra le p medie di due categorie (da solo meno condivisa), blocchi di blk settimane."""
+    wa = collections.defaultdict(list); wb = collections.defaultdict(list)
+    for r in ra:
+        wa[r[0] // blk].append(r[1])
+    for r in rb:
+        wb[r[0] // blk].append(r[1])
+    weeks = sorted(set(wa) | set(wb))
+    d = np.mean([r[1] for r in ra]) - np.mean([r[1] for r in rb]); bd = []
+    for _ in range(B):
+        ws = [weeks[j] for j in RNG.integers(0, len(weeks), len(weeks))]
+        x = [v for w in ws for v in wa.get(w, [])]; y = [v for w in ws for v in wb.get(w, [])]
+        if x and y:
+            bd.append(np.mean(x) - np.mean(y))
+    return d, np.percentile(bd, 2.5), np.percentile(bd, 97.5)
 
 
 def pct(x):
@@ -362,6 +379,22 @@ def main():
                     print(f"| {m} | {cat} | {st['n']}{flag} | {st['weeks']} | {pct(st['p'])} % [{pct(st['lo'])}; {pct(st['hi'])}] | "
                           f"{pct(st.get('pc'))} % | {100 * st.get('d', np.nan):+.0f} [{100 * st.get('dlo', np.nan):+.0f}; {100 * st.get('dhi', np.nan):+.0f}] | {st['a']:.2f} |")
             print()
+            if kind == "f":
+                # F3 (6/12): differenze non arrotondate, con blocchi di 1 e di 4 settimane, e "da solo meno condivisa"
+                for m in M:
+                    if m != MAIN[FAM[m]]:
+                        continue
+                    ctrl = pick(agg, m, "controllo", L1248)
+                    solo = pick(agg, m, "di una famiglia", L1248); cond = pick(agg, m, "condivisa", L1248)
+                    for blk in (1, 4):
+                        for cat, rows in (("solo", solo), ("condivisa", cond)):
+                            st = boot(rows, ctrl, blk=blk)
+                            if st:
+                                print(f"F3;{truth};{m};{cat}-controllo;blocco{blk};{100 * st['d']:+.2f};{100 * st['dlo']:+.2f};{100 * st['dhi']:+.2f};p={100 * st['p']:.2f} [{100 * st['lo']:.2f};{100 * st['hi']:.2f}];pc={100 * st['pc']:.2f};n={st['n']};sett={st['weeks']}")
+                        if solo and cond:
+                            d, lo, hi = boot_pair(solo, cond, blk=blk)
+                            print(f"F3;{truth};{m};solo-condivisa;blocco{blk};{100 * d:+.2f};{100 * lo:+.2f};{100 * hi:+.2f}")
+                print()
         # buchi di vento (per famiglie, tutte le corse, tutti gli anticipi oltre 12 ore)
         print("**Buchi di vento, per famiglie, novità di una famiglia, anticipo 12-96 ore**\n")
         print("| modello | tipo | casi | il vero sta dalla parte della nuova | durata mediana del buco nel vero (ore, ERA5) |")
