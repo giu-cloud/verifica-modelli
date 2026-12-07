@@ -347,8 +347,8 @@ def cmd_ascat(da, a):
 # ------------------------------------------------------------------ ASCAT da Copernicus Marine (7/12, F35.2 e F37.4)
 # Prodotto L3 a 0,125° (WIND_GLO_PHY_L3_NRT_012_002), Metop-B e Metop-C, passaggi salendo e scendendo. Account in
 # CMEMS_USER e CMEMS_PASS (segreti del deposito, mai scritti altrove). Stesso file di uscita di "ascat": ascat_<AAAA-MM>.npz.
-# Diverso dalla via KNMI: le celle sono già regrigliate e filtrate da chi fa il prodotto; non c'è la bandiera "tocca la
-# terra" della cella, si tengono le celle con vento e ora validi.
+# Si prende eastward_wind e northward_wind (il vento misurato), mai model_* (il modello di fondo che il prodotto porta accanto).
+# Le celle si filtrano con wvc_quality_flag, con le stesse bandiere della via KNMI (REJECT e LAND).
 
 
 def cmd_cmems(da, a):
@@ -365,7 +365,7 @@ def cmd_cmems(da, a):
     if not ids:
         sys.exit(3)
     node = {(int(round(la * 4)), int(round(lo * 4))): k for k, (la, lo) in enumerate(PTS)}
-    shown = set()
+    shown = set(); shown_f = set()
     for m0, m1 in months(da, a):
         lo_d = max(da, m0); hi_d = min(a, m1 - dt.timedelta(days=1))
         recs = []; per = {}
@@ -382,17 +382,20 @@ def cmd_cmems(da, a):
                     print(f"{did} {m0:%Y-%m}: tentativo {k + 1} non riuscito ({str(e)[:200]})", flush=True); time.sleep(20 * (k + 1))
             if ds is None:
                 per[did] = -1; continue
-            std = {v: ds[v].attrs.get("standard_name", "") for v in ds.data_vars}
-            uvar = next((v for v, s in std.items() if s == "eastward_wind"), None)
-            vvar = next((v for v, s in std.items() if s == "northward_wind"), None)
-            tvar = next((v for v in ds.data_vars if "measurement_time" in v), None)
-            if did not in shown:
+            # il vento misurato, non quello del modello di fondo che il prodotto porta accanto (model_*)
+            uvar = "eastward_wind" if "eastward_wind" in ds.data_vars else None
+            vvar = "northward_wind" if "northward_wind" in ds.data_vars else None
+            tvar = "measurement_time" if "measurement_time" in ds.data_vars else None
+            fvar = "wvc_quality_flag" if "wvc_quality_flag" in ds.data_vars else None
+            first = did not in shown
+            if first:
                 shown.add(did)
                 print(f"{did}: variabili {sorted(ds.data_vars)}; dimensioni {dict(ds.sizes)}; u={uvar} v={vvar} ora={tvar}"
                       f" ({ds[tvar].dtype if tvar else '-'}, {ds[tvar].attrs if tvar else ''})", flush=True)
             if not (uvar and vvar and tvar):
                 print(f"{did}: mancano vento o ora della misura: salto", flush=True); per[did] = -2; continue
-            sub = ds[[uvar, vvar, tvar]].load()
+            mvars = [x for x in ("model_eastward_wind", "model_northward_wind") if x in ds.data_vars] if first else []
+            sub = ds[[uvar, vvar, tvar] + ([fvar] if fvar else []) + mvars].load()
             dims = sub[uvar].dims
             latn = next(x for x in dims if x.lower().startswith("lat")); lonn = next(x for x in dims if x.lower().startswith("lon"))
             U = sub[uvar].transpose(*[x for x in dims if x not in (latn, lonn)], latn, lonn).values.astype(float)
@@ -407,6 +410,31 @@ def cmd_cmems(da, a):
             LA = np.broadcast_to(la[:, None], U.shape[-2:]); LO = np.broadcast_to(lo[None, :], U.shape[-2:])
             LA = np.broadcast_to(LA, U.shape); LO = np.broadcast_to(LO, U.shape)
             ok = np.isfinite(U) & np.isfinite(V) & np.isfinite(H)
+            n_val = int(ok.sum())
+            if fvar:
+                # le stesse bandiere della via KNMI: controllo di qualità, pioggia, ghiaccio, inversione, e la cella che tocca la terra
+                fa = sub[fvar].attrs
+                F = sub[fvar].transpose(*[x for x in dims if x not in (latn, lonn)], latn, lonn).values
+                F = np.where(np.isfinite(F), F, 0).astype(np.int64) if F.dtype.kind == "f" else F.astype(np.int64)
+                if "flag_meanings" in fa and "flag_masks" in fa:
+                    bits = dict(zip(str(fa["flag_meanings"]).split(), np.atleast_1d(fa["flag_masks"]).astype(np.int64)))
+                    bad = np.zeros(F.shape, bool); per_bit = {}
+                    for nm in REJECT + (LAND,):
+                        if nm in bits:
+                            b_ = ((F & bits[nm]) != 0) & ok
+                            per_bit[nm] = int(b_.sum()); bad |= b_
+                    ok &= ~bad
+                    if did not in shown_f:
+                        shown_f.add(did)
+                        print(f"{did}: bandiere {sorted(bits)}; tolte su {n_val} celle valide: {per_bit}", flush=True)
+                else:
+                    print(f"{did}: bandiere senza flag_masks ({dict(fa)}): non filtro", flush=True)
+            if len(mvars) == 2 and ok.any():
+                MU = sub[mvars[0]].transpose(*[x for x in dims if x not in (latn, lonn)], latn, lonn).values.astype(float)
+                MV = sub[mvars[1]].transpose(*[x for x in dims if x not in (latn, lonn)], latn, lonn).values.astype(float)
+                q = ok & np.isfinite(MU) & np.isfinite(MV)
+                print(f"{did}: controllo, misurato contro il modello di fondo del prodotto: scarto vettoriale medio "
+                      f"{np.mean(np.hypot(U[q] - MU[q], V[q] - MV[q])):.2f} m/s, vento medio {np.mean(np.hypot(U[q], V[q])):.2f} m/s, {int(q.sum())} celle", flush=True)
             kk = np.full(U.shape, -1, dtype=int)
             if ok.any():
                 rr = np.floor(LA[ok] * 4).astype(int); cc = np.floor(LO[ok] * 4).astype(int)

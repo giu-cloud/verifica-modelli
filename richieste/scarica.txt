@@ -1,2 +1,2 @@
-# 7/12 (F37.4): ASCAT da Copernicus Marine, prima un mese di prova. L'archivio di modelli ed ERA5 (gennaio 2023 - settembre 2026) è già nelle release dati-AAAA-MM.
+# 7/12 (F37.4): ASCAT da Copernicus Marine, mese di prova rifatto (la prima prova prendeva per errore il vento nord-sud del modello di fondo).
 ascat 2025-10
