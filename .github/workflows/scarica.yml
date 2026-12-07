@@ -2,6 +2,7 @@ name: scarica
 # Archivio della "novità di uno": modelli globali (IFS, AIFS, GFS, GEFS controllo), ERA5 e ASCAT ai 771 punti al largo
 # delle nove aree (novita/aree.json). Solo dati aperti. Parte quando cambia richieste/scarica.txt, o a mano.
 # richieste/scarica.txt: una riga per lavoro, "modelli AAAA-MM", "era5 AAAA-MM" o "ascat AAAA-MM".
+# ASCAT (7/12): da Copernicus Marine se ci sono i segreti CMEMS_USER e CMEMS_PASS, se no da PO.DAAC o KNMI.
 # Ogni lavoro mette i suoi file nella release dati-AAAA-MM (mod_*.npz, era5_*.npz, ascat_*.npz, tempi_*.json).
 on:
   push:
@@ -75,13 +76,22 @@ jobs:
       - uses: actions/checkout@v4
         if: matrix.cosa != 'niente'
       - if: matrix.cosa != 'niente'
-        run: pip install -q numpy netCDF4 requests
+        run: pip install -q numpy netCDF4 requests copernicusmarine
       - name: lavoro
         if: matrix.cosa != 'niente'
         env:
           EARTHDATA_USER: ${{ secrets.EARTHDATA_USER }}
           EARTHDATA_PASS: ${{ secrets.EARTHDATA_PASS }}
+          CMEMS_USER: ${{ secrets.CMEMS_USER }}
+          CMEMS_PASS: ${{ secrets.CMEMS_PASS }}
         run: |
+          M=${{ matrix.mese }}; D0="$M-01"; D1=$(date -d "$D0 +1 month -1 day" +%F)
+          if [ -n "$CMEMS_USER" ] && [ -n "$CMEMS_PASS" ]; then
+            echo "ASCAT da Copernicus Marine (L3 a 0,125 gradi)"
+            mkdir -p out && cd out && python3 ../novita/scarica.py cmems "$D0" "$D1" 2>&1 | tee lavoro.log
+            mv tempi_ascat.json "tempi_ascat_$M.json" 2>/dev/null || true
+            exit 0
+          fi
           if [ -n "$EARTHDATA_USER" ] && [ -n "$EARTHDATA_PASS" ]; then
             printf 'machine urs.earthdata.nasa.gov login %s password %s\n' "$EARTHDATA_USER" "$EARTHDATA_PASS" > ~/.netrc; chmod 600 ~/.netrc
             echo "ASCAT da PO.DAAC (account Earthdata)"

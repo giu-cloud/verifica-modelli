@@ -344,8 +344,92 @@ def cmd_ascat(da, a):
     json.dump(STAT, open("tempi_ascat.json", "w"), indent=1)
 
 
+# ------------------------------------------------------------------ ASCAT da Copernicus Marine (7/12, F35.2 e F37.4)
+# Prodotto L3 a 0,125° (WIND_GLO_PHY_L3_NRT_012_002), Metop-B e Metop-C, passaggi salendo e scendendo. Account in
+# CMEMS_USER e CMEMS_PASS (segreti del deposito, mai scritti altrove). Stesso file di uscita di "ascat": ascat_<AAAA-MM>.npz.
+# Diverso dalla via KNMI: le celle sono già regrigliate e filtrate da chi fa il prodotto; non c'è la bandiera "tocca la
+# terra" della cella, si tengono le celle con vento e ora validi.
+
+
+def cmd_cmems(da, a):
+    import copernicusmarine as cm
+    user, pw = os.environ.get("CMEMS_USER"), os.environ.get("CMEMS_PASS")
+    if not user or not pw:
+        print("CMEMS_USER o CMEMS_PASS mancano: niente da fare", flush=True); sys.exit(2)
+    prod = os.environ.get("CMEMS_PRODOTTO", "WIND_GLO_PHY_L3_NRT_012_002")
+    t_all = time.time()
+    d = cm.describe(product_id=prod, disable_progress_bar=True)
+    ids = sorted({x.dataset_id for p in d.products for x in p.datasets
+                  if "ascat" in x.dataset_id and "metop" in x.dataset_id and "0.125deg" in x.dataset_id})
+    print(f"{prod}: {len(ids)} dataset ASCAT: {', '.join(ids)}", flush=True)
+    if not ids:
+        sys.exit(3)
+    node = {(int(round(la * 4)), int(round(lo * 4))): k for k, (la, lo) in enumerate(PTS)}
+    shown = set()
+    for m0, m1 in months(da, a):
+        lo_d = max(da, m0); hi_d = min(a, m1 - dt.timedelta(days=1))
+        recs = []; per = {}
+        for did in ids:
+            code = 1 if "metopb" in did else (2 if "metopc" in did else 9)
+            ds = None
+            for k in range(3):
+                try:
+                    ds = cm.open_dataset(dataset_id=did, username=user, password=pw,
+                                         minimum_longitude=1.8, maximum_longitude=20.6, minimum_latitude=33.8, maximum_latitude=46.2,
+                                         start_datetime=f"{lo_d:%Y-%m-%d}T00:00:00", end_datetime=f"{hi_d:%Y-%m-%d}T23:59:59")
+                    break
+                except Exception as e:
+                    print(f"{did} {m0:%Y-%m}: tentativo {k + 1} non riuscito ({str(e)[:200]})", flush=True); time.sleep(20 * (k + 1))
+            if ds is None:
+                per[did] = -1; continue
+            std = {v: ds[v].attrs.get("standard_name", "") for v in ds.data_vars}
+            uvar = next((v for v, s in std.items() if s == "eastward_wind"), None)
+            vvar = next((v for v, s in std.items() if s == "northward_wind"), None)
+            tvar = next((v for v in ds.data_vars if "measurement_time" in v), None)
+            if did not in shown:
+                shown.add(did)
+                print(f"{did}: variabili {sorted(ds.data_vars)}; dimensioni {dict(ds.sizes)}; u={uvar} v={vvar} ora={tvar}"
+                      f" ({ds[tvar].dtype if tvar else '-'}, {ds[tvar].attrs if tvar else ''})", flush=True)
+            if not (uvar and vvar and tvar):
+                print(f"{did}: mancano vento o ora della misura: salto", flush=True); per[did] = -2; continue
+            sub = ds[[uvar, vvar, tvar]].load()
+            dims = sub[uvar].dims
+            latn = next(x for x in dims if x.lower().startswith("lat")); lonn = next(x for x in dims if x.lower().startswith("lon"))
+            U = sub[uvar].transpose(*[x for x in dims if x not in (latn, lonn)], latn, lonn).values.astype(float)
+            V = sub[vvar].transpose(*[x for x in dims if x not in (latn, lonn)], latn, lonn).values.astype(float)
+            T = sub[tvar].transpose(*[x for x in dims if x not in (latn, lonn)], latn, lonn).values
+            if np.issubdtype(T.dtype, np.datetime64):
+                H = (T - np.datetime64("2020-01-01T00:00:00")) / np.timedelta64(1, "h")
+                H = np.where(np.isnat(T), np.nan, H)
+            else:
+                print(f"{did}: l'ora della misura non è una data ({T.dtype}): salto", flush=True); per[did] = -3; continue
+            la = sub[latn].values.astype(float); lo = sub[lonn].values.astype(float); lo = np.where(lo > 180, lo - 360, lo)
+            LA = np.broadcast_to(la[:, None], U.shape[-2:]); LO = np.broadcast_to(lo[None, :], U.shape[-2:])
+            LA = np.broadcast_to(LA, U.shape); LO = np.broadcast_to(LO, U.shape)
+            ok = np.isfinite(U) & np.isfinite(V) & np.isfinite(H)
+            kk = np.full(U.shape, -1, dtype=int)
+            if ok.any():
+                rr = np.floor(LA[ok] * 4).astype(int); cc = np.floor(LO[ok] * 4).astype(int)
+                kk[ok] = [node.get((r, c), -1) for r, c in zip(rr, cc)]
+            sel = kk >= 0
+            per[did] = int(sel.sum())
+            for k_, h_, u_, v_ in zip(kk[sel], H[sel], U[sel], V[sel]):
+                recs.append((h_, k_, u_, v_, code))
+        R = np.array(recs, dtype=float) if recs else np.zeros((0, 5))
+        name = f"ascat_{m0:%Y-%m}.npz"
+        np.savez_compressed(name, ore=R[:, 0], punto=R[:, 1].astype(np.int16), u=np.round(R[:, 2] * 100).astype(np.int16),
+                            v=np.round(R[:, 3] * 100).astype(np.int16), sat=R[:, 4].astype(np.int8))
+        print(f"{name}: {len(R)} celle ({'; '.join(f'{k}: {n}' for k, n in per.items())}), "
+              f"{os.path.getsize(name) / 1e6:.1f} MB", flush=True)
+        STAT[f"celle_{m0:%Y-%m}"] = len(R)
+    STAT["secondi_totali"] = time.time() - t_all
+    json.dump(STAT, open("tempi_ascat.json", "w"), indent=1)
+
+
 if __name__ == "__main__":
     cmd = sys.argv[1]; da = dt.date.fromisoformat(sys.argv[2]); a = dt.date.fromisoformat(sys.argv[3])
+    if cmd == "cmems":
+        cmd_cmems(da, a); sys.exit(0)
     if cmd == "modelli":
         corse = [int(x) for x in (sys.argv[5] if len(sys.argv) > 5 and sys.argv[4] == "--corse" else "0,12").split(",")]
         cmd_modelli(da, a, corse)
